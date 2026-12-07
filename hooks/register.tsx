@@ -20,6 +20,10 @@ const isCompactionUnreported = atom(
   false,
 )
 
+// Surfaces that have drawn the band (visible, not collapsed) since this module loaded.
+// Where one of them is attached, the reply footer would only repeat the band.
+const bandSurfaces = new Set<string>()
+
 const HANDOFF_NOTE =
   '[context-bar] The conversation is close to its auto-compact point. Before ' +
   'anything else, run the /session-handoff:handoff skill (reuse the session ' +
@@ -87,7 +91,6 @@ async function measure($: EngineInterface, tokens?: number, window?: number) {
     isAutoCompactOn: b?.isAutoCompactEnabled ?? false,
   }
   await update($, fill, () => next)
-  if (next.window > 0) $.ui.status(`Context ${summaryText(next)}`)
 
   const s = share(next)
   if (s >= WARN_AT && !(await read($, hasWarned))) {
@@ -130,7 +133,7 @@ export const register: Register = on => {
   })
 
   // Each prompt carries, unseen by the person, the footer the reply ends with
-  // (for clients that draw no bar) and, near the threshold, the handoff note.
+  // (only for clients that have not drawn the band, e.g. Cowork) and, near the threshold, the handoff note.
   // Bookkeeping never blocks the prompt: any failure lets it through unchanged.
   on('prompt.submit', async ($, e, next) => {
     if (e.command || e.isMeta) return next(e)
@@ -143,8 +146,10 @@ export const register: Register = on => {
         extra.push(HANDOFF_NOTE)
       }
 
+      const attached = await $.session.surfaces()
+      const hasBand = attached.some(s => bandSurfaces.has(s))
       const f = await read($, fill)
-      if (f !== null && f.window > 0 && !(await read($, isHidden))) {
+      if (!hasBand && f !== null && f.window > 0 && !(await read($, isHidden))) {
         let footer = `Context ${barText(f)} ${summaryText(f)}`
         const l = await read($, last)
         if (l && (await read($, isCompactionUnreported))) {
@@ -205,7 +210,15 @@ export const register: Register = on => {
 
   // Clients that draw add-on UI (terminal, Claude Code desktop) get a live bar.
   on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
-    if (e.props.hasSurvey || (await read($, isHidden))) return next(e)
+    if (e.props.hasSurvey || (await read($, isHidden))) {
+      bandSurfaces.delete(e.surface)
+      return next(e)
+    }
+    // Count this surface as showing the band only when a visible row is returned.
+    const shown = () => {
+      if (e.props.isCollapsed) bandSurfaces.delete(e.surface)
+      else bandSurfaces.add(e.surface)
+    }
 
     const f = await read($, fill)
     const p = await read($, phase)
@@ -213,6 +226,7 @@ export const register: Register = on => {
     const { Box, Text } = $.ui.resolve(e)
 
     if (p === 'compacting') {
+      shown()
       return (
         <Box>
           <Text color="warning" bold>
@@ -222,7 +236,11 @@ export const register: Register = on => {
       )
     }
 
-    if (f === null || f.window <= 0) return next(e)
+    if (f === null || f.window <= 0) {
+      bandSurfaces.delete(e.surface)
+      return next(e)
+    }
+    shown()
 
     const s = share(f)
     const color = s >= WARN_AT ? 'error' : s >= 0.6 ? 'warning' : 'success'

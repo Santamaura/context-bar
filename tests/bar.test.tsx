@@ -1,9 +1,11 @@
+// Test fixtures stub only the fields the mod reads; the full engine types are not needed here.
+// @ts-nocheck
 import { expect, test } from 'claude-code/testing'
 
 const BAND = {
   plugin: 'context-bar',
   component: 'AbovePrompt',
-  props: { hasSurvey: false },
+  props: { hasSurvey: false, isCollapsed: false, isWorking: false },
 } as const
 
 const usage = (tokens: number) => ({
@@ -30,6 +32,7 @@ test('the bar shows fill and the auto-compact point, then compaction', async ($,
   on('session.measure', (_, e) => ({ changed: e.changed }))
   on('prompt.submit', (_, e) => ({ text: e.text, context: e.context }))
   on('ui.status', () => ({ value: undefined }))
+  on('session.surfaces', () => ({ value: [] }))   // Cowork: nothing attached draws the band
   on('clock.now', () => ({ value: 1_790_000_000_000 }))
   on('session.compact', () => ({ messages: [{ role: 'user', text: 'summary', toolUses: [] }] as any, tokensBefore: 150_000, tokensAfter: 20_000 }))
 
@@ -60,4 +63,47 @@ test('the bar shows fill and the auto-compact point, then compaction', async ($,
   expect(after.context.join('\n')).not.toContain('/session-handoff:handoff')
   const again: any = await $.prompt.submit({ text: 'once more' })
   expect(again.context.join('\n')).not.toContain('compacted at')
+})
+
+test('no reply footer where an attached surface already shows the band', async ($, on) => {
+  let attached: string[] = ['desktop']
+  let statusCalls = 0
+  on('session.usage', () => usage(84_000))
+  on('ui.toast', () => ({ value: undefined }))
+  on('ui.status', () => {
+    statusCalls += 1
+    return { value: undefined }
+  })
+  on('session.measure', (_, e) => ({ changed: e.changed }))
+  on('session.surfaces', () => ({ value: attached }))
+  on('prompt.submit', (_, e) => ({ text: e.text, context: e.context }))
+
+  await $.session.measure({ context: { tokens: 84_000, window: 200_000 }, rateLimits: [], changed: ['context'] })
+
+  // Before any band is drawn, the footer is still sent (the band may never show).
+  const first: any = await $.prompt.submit({ text: 'one' })
+  expect((first.context ?? []).join('\n')).toContain('42% · 84K / 200K')
+
+  // Claude Code desktop draws the band: the footer would only repeat it.
+  let ui = await $.ui.mount({ ...BAND, surface: 'desktop' })
+  expect((await ui.find({ type: 'Text', text: /auto-compacts at 160K/ }))?.text).toContain('42%')
+  await ui.unmount()
+  const second: any = await $.prompt.submit({ text: 'two' })
+  expect((second.context ?? []).join('\n')).not.toContain('[context-bar] End your reply')
+
+  // The person collapses the band: the footer comes back.
+  ui = await $.ui.mount({ ...BAND, props: { ...BAND.props, isCollapsed: true }, surface: 'desktop' })
+  await ui.unmount()
+  const third: any = await $.prompt.submit({ text: 'three' })
+  expect((third.context ?? []).join('\n')).toContain('42% · 84K / 200K')
+
+  // Only a phone is attached now, and it has not drawn the band: footer stays.
+  ui = await $.ui.mount({ ...BAND, surface: 'desktop' })
+  await ui.unmount()
+  attached = ['mobile']
+  const fourth: any = await $.prompt.submit({ text: 'four' })
+  expect((fourth.context ?? []).join('\n')).toContain('42% · 84K / 200K')
+
+  // No duplicate status-line entry any more.
+  expect(statusCalls).toBe(0)
 })
